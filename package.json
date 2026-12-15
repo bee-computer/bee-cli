@@ -36,6 +36,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "asn1js": "^4.1.0",
+    "cbor-x": "^1.6.9",
     "date-fns": "^4.1.0",
     "handlebars": "^4.7.10",
     "qrcode": "^1.5.4",
