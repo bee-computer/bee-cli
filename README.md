@@ -234,6 +234,100 @@ Bee Proxy sets Bun's server idle timeout to 120 seconds by default. Use
 to disable idle request timeouts. In socket mode, the CLI removes stale socket
 files before listening.
 
+## Enclave Attestation
+
+The developer API runs inside an AWS Nitro enclave. Before the CLI sends any
+request to it, it checks that the TLS connection it is about to use belongs to
+a genuine enclave running a Bee-signed build. This mirrors the iOS and Android
+apps (`AttestationVerifier.swift`, `AttestationVerifier.kt`). If any check
+fails, the connection is closed before the request is written, so the
+developer token is never sent. Production cannot opt out.
+
+### What is verified
+
+The evidence travels in the server's TLS leaf certificate, in X.509 extension
+`2.23.133.5.4.9` (a NitroTPM CMW container). There is no separate attestation
+endpoint and no client nonce. Freshness comes from the short-lived leaf, which
+lives about 15 minutes, together with the signed timestamps described below.
+
+For every TLS handshake to the developer API, the CLI checks:
+
+1. **TLS chain**: the chain must lead to the pinned Bee CA for the environment
+   (`sources/certs.ts`), and the hostname must match. This is the existing CA
+   pin.
+2. **COSE_Sign1**: the NitroTPM attestation document must be signed with ES384
+   by the enclave certificate it contains.
+3. **Nitro chain**: the enclave certificate must chain, through the document's
+   `cabundle`, to the AWS Nitro Enclaves root in
+   `sources/attestation/nitro-enclaves-root.der`. That file is pinned by its
+   SHA-256 hash, `641a0321…bb5b`. The chain is checked at the enclave
+   certificate's issuance time.
+4. **Key binding**: SHA-256 of the TLS leaf's SubjectPublicKeyInfo must equal
+   the metadata `pubkey-hash`, and its hex form must equal the signed
+   `user_data`. Evidence copied onto a different TLS key fails.
+5. **Freshness**: the attestation timestamp must fall within both the enclave
+   certificate's validity and the TLS leaf's validity (5 minutes of clock skew
+   allowed), and must not be in the future. The leaf itself must be valid now.
+6. **Sigstore bundle**: the bundle must be version 1 and not expired. Its
+   signed `context` must have `owner=bee`, the environment's `env`
+   (`production` or `staging`), and `allowKeys=true`. In production, the
+   context must also have `serviceName=app-api-developer`.
+7. **Timestamp and signer**: an RFC 3161 timestamp from the pinned Sigstore
+   TSA must cover the AMI Rekor entry. The AMI signing certificate must chain
+   to the pinned `PceAmiBuilderRootCa` at that timestamp.
+8. **Transparency log**: every AMI entry and signing-certificate entry must be
+   included, via Merkle proof, under a checkpoint signed by a pinned Rekor log.
+   The AMI entry's digest must equal SHA-256 of the canonical
+   `{context, expires, pcrs, version}` payload. That payload must be signed by
+   a logged, root-chained signing key.
+9. **PCRs**: every PCR in the signed Sigstore `pcrMap` (PCR4, PCR7, PCR12 and
+   PCR14 at minimum) must equal the PCR the NitroTPM measured.
+
+### When it runs
+
+- The check runs in Bun's `tls.checkServerIdentity` hook, on the certificate of
+  the connection that carries the request. Once a leaf passes, the result is
+  cached by the leaf's fingerprint until the leaf or the Sigstore bundle
+  expires. A new leaf is verified again.
+- Before the first request of each process, the client sends an
+  unauthenticated `HEAD /`. It refuses to continue unless the hook actually ran
+  and passed for that host, so a runtime that ignored the hook could never
+  receive the token.
+- Requests that carry credentials never follow redirects. Requests to a
+  different origin are refused.
+- Proxy mode (`bee login --proxy`) does not attach a token. The proxy holds the
+  token and does its own attestation: `bee proxy` uses the attested client for
+  its upstream requests. Proxy clients refuse requests that carry an
+  `Authorization` header.
+- The pairing call to `auth.beeai-services.com` uses system TLS and is not
+  attested. The auth host is not an enclave, and the mobile apps exclude it
+  too.
+- On staging only, `BEE_STAGING_ATTESTATION_BYPASS=1` reports failures on
+  stderr but lets requests through. This is the same as the mobile apps'
+  non-production development bypass. It is ignored in production.
+
+### Updating expected measurements
+
+No PCR values are hard-coded. Expected measurements come from the Sigstore
+bundle, which the AMI builder signs, logs in Rekor, and timestamps. A new
+enclave build therefore needs no CLI change. A CLI change is needed only in
+these cases:
+
+- **Trust-anchor rotation** (Nitro root, `PceAmiBuilderRootCa`, Sigstore TSA
+  certificates, Rekor log keys): edit `sources/attestation/trust.ts`. For the
+  Nitro root, also replace `nitro-enclaves-root.der` and update
+  `NITRO_ROOT_SHA256`. Keep these values in sync with the iOS client and treat
+  each change as a security review.
+- **Policy change** (a new `env` or `serviceName`): edit the `attestation`
+  entry in `sources/environment.ts`.
+- **Fixtures**: `sources/attestation/fixtures/prod-leaf-*.der` are real leaves
+  recorded from production. To inspect a live server and record a new leaf, run:
+
+  ```bash
+  bun scripts/attestation-check.ts prod --save sources/attestation/fixtures/prod-leaf-c.der
+  bun scripts/attestation-check.ts staging --url https://developer.ce.dev.bee-staging.com/
+  ```
+
 ## Stream Events
 
 Use `bee stream` to receive server-sent events (SSE). You can filter events with
