@@ -109,6 +109,11 @@ export function createAttestedClient(options: AttestedClientOptions): DeveloperC
     baseUrl: base.toString(),
     isProxy: false,
     fetch: async (path, init) => {
+      // The CA pin and the attestation hook ride on Bun's `fetch` `tls`
+      // option. Node's fetch silently ignores it, so refuse before any I/O.
+      if (typeof Bun === "undefined") {
+        throw new AttestationError("not-verified", "the attested developer client requires the Bun runtime");
+      }
       const url = new URL(path, base);
       if (url.origin !== base.origin) {
         throw new Error(`Refusing to send a request outside ${base.origin}.`);

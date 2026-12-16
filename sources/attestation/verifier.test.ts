@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Tag } from "cbor-x";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { AttestationError, type AttestationFailure } from "@/attestation/errors";
 import {
   decodeCbor,
@@ -360,6 +361,8 @@ describe("trust material", () => {
   it("ships the Nitro root that iOS pins", () => {
     const digest = createHash("sha256").update(defaultTrustAnchors().nitroRootDer).digest("hex");
     expect(digest).toBe(NITRO_ROOT_SHA256);
+    const file = new Uint8Array(readFileSync(new URL("./nitro-enclaves-root.der", import.meta.url)));
+    expect(Buffer.from(defaultTrustAnchors().nitroRootDer).equals(Buffer.from(file))).toBe(true);
   });
 
   it("recorded leaves chain to the pinned production Bee CA", () => {
